@@ -1,5 +1,9 @@
 # dota2-metagrid-bot
 
+[![Release](https://img.shields.io/github/v/release/paintdrip/dota2-metagrid-bot?style=flat&color=58A6FF&label=release)](https://github.com/paintdrip/dota2-metagrid-bot/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/paintdrip/dota2-metagrid-bot/total?style=flat&color=brightgreen&label=downloads)](https://github.com/paintdrip/dota2-metagrid-bot/releases)
+[![License](https://img.shields.io/github/license/paintdrip/dota2-metagrid-bot?style=flat)](LICENSE)
+
 Терминальная утилита для Windows, которая ежедневно скачивает прямо в доту метовую сетку
 героев Dota 2 с [dota2protracker.com/meta-hero-grids](https://dota2protracker.com/meta-hero-grids)
 (режим **D2PT Rating**) и записывает её в конфиг игры:
