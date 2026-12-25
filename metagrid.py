@@ -9,23 +9,29 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import logging
 import logging.handlers
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 URL = "https://dota2protracker.com/meta-hero-grids"
 DEFAULT_MODE = "d2ptrating"
 AUTO_SKIP_HOURS = 20
-CHROME_ATTEMPTS = 3
-CHROME_TIMEOUT = 120  # секунд на одну попытку headless-рендера
+# Documented Valve v3 public presets, not the interactive Hero Grid Studio page.
+PRESETS = {"d2ptrating": "d2pt-classic", "d2pt-classic": "d2pt-classic",
+           "role-tier-list": "role-tier-list", "pro-meta": "pro-meta"}
+MAX_GRID_BYTES = 2 * 1024 * 1024
+REQUEST_TIMEOUT = 30
+USER_AGENT = "dota2-metagrid-bot (+https://github.com/paintdrip/dota2-metagrid-bot)"
 STATE_DIR_NAME = "dota2-metagrid"
 LOG_FILE_NAME = "metagrid.log"
 LOG_MAX_BYTES = 1_000_000  # ~1 МБ на файл, всего 2 файла (текущий + 1 архивный)
@@ -43,283 +49,46 @@ class MetaGridError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Загрузка страницы (Cloudflare bypass)
+# Получение готовой сетки из официального публичного JSON-экспорта
 # ---------------------------------------------------------------------------
 
-def _validate_html(html: str) -> bool:
-    """Грубая проверка, что мы получили реальную страницу, а не заглушку Cloudflare."""
-    return "start(app, element" in html and "grids" in html
-
-
-def fetch_html_cffi(url: str, verbose: bool = False) -> str:
-    """Основной путь: HTTP-запрос с impersonation Chrome через curl_cffi."""
+def grid_url(mode: str) -> str:
     try:
-        from curl_cffi import requests as cffi_requests
-    except ImportError as exc:  # pragma: no cover
-        raise MetaGridError(
-            "Не установлен пакет curl_cffi. Выполните: pip install -r requirements.txt"
-        ) from exc
+        slug = PRESETS[mode]
+    except KeyError:
+        raise MetaGridError(f"Неизвестный режим: {mode}. Доступны: {', '.join(PRESETS)}.") from None
+    return f"{URL}/sync/preset/{slug}.json"
 
-    resp = cffi_requests.get(url, impersonate="chrome", timeout=60)
-    if resp.status_code != 200:
-        raise MetaGridError(f"curl_cffi: HTTP {resp.status_code}")
-    html = resp.text
-    if not _validate_html(html):
-        raise MetaGridError("curl_cffi: ответ похож на заглушку Cloudflare, а не на страницу")
+
+def _invalid_constant(value: str):
+    raise ValueError(f"{value} не допускается в JSON")
+
+
+def fetch_grid(url: str, verbose: bool = False) -> dict:
+    """Скачать Valve v3 JSON без браузера, разбора HTML и выполнения JavaScript."""
+    request = Request(url, headers={"Accept": "application/json", "User-Agent": USER_AGENT})
+    try:
+        with urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+            if response.status != 200:
+                raise MetaGridError(f"Dota2ProTracker: HTTP {response.status}. Конфиг не изменён.")
+            body = response.read(MAX_GRID_BYTES + 1)
+    except HTTPError as exc:
+        exc.close()
+        raise MetaGridError(f"Dota2ProTracker: HTTP {exc.code}. Конфиг не изменён.") from exc
+    except (URLError, OSError, http.client.HTTPException) as exc:
+        raise MetaGridError(f"Не удалось скачать сетку Dota2ProTracker: {exc}") from exc
+    if len(body) > MAX_GRID_BYTES:
+        raise MetaGridError("Размер ответа Dota2ProTracker превышает допустимый. Конфиг не изменён.")
+    try:
+        grid = json.loads(body.decode("utf-8-sig"), parse_constant=_invalid_constant)
+    except (ValueError, RecursionError) as exc:
+        raise MetaGridError("Dota2ProTracker не вернул корректный JSON сетки. "
+                            "Конфиг не изменён.") from exc
+    if not isinstance(grid, dict):
+        raise MetaGridError("Ответ Dota2ProTracker не содержит объекта с configs. Конфиг не изменён.")
     if verbose:
-        print(f"[curl_cffi] получено {len(html)} байт")
-    return html
-
-
-def _browser_candidates(os_name: str | None = None) -> list[str]:
-    """Возможные пути к браузеру на текущей платформе.
-
-    Приоритет — Microsoft Edge: он предустановлен на всех Windows 10/11.
-    Edge — Chromium, поэтому headless-флаги у него те же, что у Chrome.
-    Firefox не подходит: headless-режима с выгрузкой DOM у него нет.
-    """
-    if os_name is None:
-        os_name = os.name
-    candidates: list[str] = []
-    if os_name == "nt":
-        prefixes = [
-            os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
-            os.environ.get("PROGRAMFILES", r"C:\Program Files"),
-            os.environ.get("LOCALAPPDATA", ""),
-        ]
-        rels = [
-            r"Microsoft\Edge\Application\msedge.exe",
-            r"Google\Chrome\Application\chrome.exe",
-        ]
-        candidates.extend(p + "\\" + r for p in prefixes if p for r in rels)
-        # Путь из реестра: HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe
-        try:
-            import winreg
-
-            for exe in ("msedge.exe", "chrome.exe"):
-                try:
-                    with winreg.OpenKey(
-                        winreg.HKEY_LOCAL_MACHINE,
-                        rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}",
-                    ) as key:
-                        candidates.append(winreg.QueryValueEx(key, "")[0])
-                except OSError:
-                    pass
-        except ImportError:
-            pass
-    else:
-        for name in ("microsoft-edge", "google-chrome", "chrome", "chromium", "chromium-browser"):
-            path = shutil.which(name)
-            if path:
-                candidates.append(path)
-    # Убираем дубликаты, сохраняя порядок
-    seen: set[str] = set()
-    result: list[str] = []
-    for c in candidates:
-        if c not in seen and os.path.exists(c):
-            seen.add(c)
-            result.append(c)
-    return result
-
-
-def find_browser() -> str:
-    """Найти установленный браузер для headless-рендера (Edge в приоритете)."""
-    candidates = _browser_candidates()
-    if not candidates:
-        raise MetaGridError(
-            "Не найден ни Microsoft Edge, ни Google Chrome. Один из них нужен "
-            "для обхода защиты Cloudflare, когда прямой запрос заблокирован."
-        )
-    return candidates[0]
-
-
-def fetch_html_browser(url: str, verbose: bool = False) -> str:
-    """Запасной путь: рендер страницы headless-браузером с временным профилем.
-
-    Профиль сохраняется между попытками — кука cf_clearance, полученная на
-    первой попытке, помогает на следующих.
-    """
-    browser = find_browser()
-    log.info("Headless-браузер: %s", browser)
-    profile = tempfile.mkdtemp(prefix="metagrid-browser-")
-    last_error = "неизвестная ошибка"
-    try:
-        for attempt in range(1, CHROME_ATTEMPTS + 1):
-            if verbose:
-                print(f"[browser] попытка {attempt}/{CHROME_ATTEMPTS}: {browser}")
-            cmd = [
-                browser,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-first-run",
-                "--no-default-browser-check",
-                f"--user-data-dir={profile}",
-                "--virtual-time-budget=30000",
-                "--dump-dom",
-                url,
-            ]
-            try:
-                proc = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=CHROME_TIMEOUT,
-                    encoding="utf-8", errors="replace",
-                )
-            except subprocess.TimeoutExpired:
-                last_error = f"таймаут {CHROME_TIMEOUT} с"
-                continue
-            html = proc.stdout or ""
-            if _validate_html(html):
-                if verbose:
-                    print(f"[browser] получено {len(html)} байт")
-                return html
-            last_error = "ответ не похож на страницу (возможно, Cloudflare challenge)"
-            time.sleep(2)
-    finally:
-        shutil.rmtree(profile, ignore_errors=True)
-    raise MetaGridError(f"Headless-браузер: не удалось получить страницу ({last_error})")
-
-
-def fetch_html(url: str, verbose: bool = False) -> str:
-    """Скачать HTML страницы: сначала curl_cffi, при неудаче — headless-браузер."""
-    try:
-        html = fetch_html_cffi(url, verbose)
-        log.info("Страница получена через curl_cffi (%d байт)", len(html))
-        return html
-    except MetaGridError as exc:
-        log.info("curl_cffi не сработал (%s), переключаюсь на headless-браузер", exc)
-        if verbose:
-            print(f"[fetch] прямой запрос не сработал: {exc}")
-            print("[fetch] переключаюсь на headless-браузер (Edge/Chrome)...")
-        html = fetch_html_browser(url, verbose)
-        log.info("Страница получена через headless-браузер (%d байт)", len(html))
-        return html
-
-
-# ---------------------------------------------------------------------------
-# Извлечение и парсинг данных сетки
-# ---------------------------------------------------------------------------
-
-def _extract_balanced(text: str, start: int) -> str:
-    """Извлечь подстроку от открывающей скобки text[start] до парной закрывающей.
-
-    Учитывает строковые литералы и экранирование внутри них.
-    """
-    pairs = {"[": "]", "{": "}"}
-    opener = text[start]
-    closer = pairs[opener]
-    depth = 0
-    in_str: str | None = None
-    escaped = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_str:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == in_str:
-                in_str = None
-            continue
-        if ch in ('"', "'"):
-            in_str = ch
-        elif ch == opener:
-            depth += 1
-        elif ch == closer:
-            depth -= 1
-            if depth == 0:
-                return text[start : i + 1]
-    raise MetaGridError("Не удалось найти конец массива data в HTML страницы (битый ответ?)")
-
-
-def extract_data_literal(html: str) -> str:
-    """Найти вызов start(app, element, {...}) и извлечь литерал массива data."""
-    idx = html.find("start(app, element")
-    if idx == -1:
-        raise MetaGridError(
-            "В HTML не найден вызов start(app, element, ...) — структура страницы "
-            "изменилась или это не страница dota2protracker."
-        )
-    match = re.search(r"\bdata\s*:\s*\[", html[idx:])
-    if not match:
-        raise MetaGridError("После start(app, element ...) не найден массив data.")
-    array_start = idx + match.end() - 1  # позиция '['
-    return _extract_balanced(html, array_start)
-
-
-def parse_js_literal(literal: str):
-    """Распарсить JS-литерал (devalue): сначала json, затем json5 с предобработкой."""
-    try:
-        return json.loads(literal)
-    except json.JSONDecodeError:
-        pass
-    try:
-        import json5
-    except ImportError as exc:  # pragma: no cover
-        raise MetaGridError(
-            "Не установлен пакет json5. Выполните: pip install -r requirements.txt"
-        ) from exc
-    # void 0 / undefined / NaN не являются валидным JSON — заменяем на null.
-    # (Наивная замена может задеть строковые значения с такими словами — приемлемый риск.)
-    cleaned = re.sub(r"\bvoid\s+0\b", "null", literal)
-    cleaned = re.sub(r"\bundefined\b", "null", cleaned)
-    try:
-        return json5.loads(cleaned)
-    except Exception as exc:
-        raise MetaGridError(f"Не удалось распарсить данные страницы: {exc}") from exc
-
-
-def _find_grids_container(data) -> dict:
-    """Найти среди элементов массива data объект, содержащий поле grids (dict)."""
-    if not isinstance(data, list):
-        raise MetaGridError("Массив data на странице имеет неожиданный формат (не список).")
-
-    def candidates(obj, depth: int):
-        """Словари внутри obj на глубине до depth включительно."""
-        if isinstance(obj, dict):
-            yield obj
-            if depth > 0:
-                for value in obj.values():
-                    yield from candidates(value, depth - 1)
-        elif isinstance(obj, list) and depth > 0:
-            for item in obj:
-                yield from candidates(item, depth - 1)
-
-    for element in data:
-        for cand in candidates(element, depth=2):
-            if isinstance(cand.get("grids"), dict):
-                return cand
-    raise MetaGridError(
-        "В данных страницы не найден объект с полем grids — "
-        "сайт изменил структуру данных, требуется обновление утилиты."
-    )
-
-
-def pick_grid(grids: dict, mode: str) -> dict:
-    """Выбрать из grids нужный режим с fallback: точное имя -> 'd2pt' -> matches_wr -> первый."""
-    if mode in grids:
-        grid = grids[mode]
-    else:
-        d2pt_keys = [k for k in grids if "d2pt" in k.lower()]
-        if d2pt_keys:
-            grid = grids[d2pt_keys[0]]
-        elif "matches_wr" in grids:
-            grid = grids["matches_wr"]
-        elif grids:
-            grid = grids[next(iter(grids))]
-        else:
-            raise MetaGridError("Объект grids на странице пуст.")
-    if not isinstance(grid, dict) or "configs" not in grid:
-        raise MetaGridError(
-            f"Сетка для режима '{mode}' имеет неожиданную структуру (нет поля configs)."
-        )
+        print(f"[sync] получено {len(body)} байт JSON")
     return grid
-
-
-def parse_grid_from_html(html: str, mode: str = DEFAULT_MODE) -> dict:
-    """Полный цикл: HTML -> готовая структура hero_grid_config.json."""
-    literal = extract_data_literal(html)
-    data = parse_js_literal(literal)
-    container = _find_grids_container(data)
-    return pick_grid(container["grids"], mode)
 
 
 def validate_grid(grid: dict) -> None:
@@ -370,6 +139,9 @@ def validate_grid(grid: dict) -> None:
         if not problems and total_heroes < MIN_TOTAL_HEROES:
             problems.append(f"подозрительно мало героев суммарно: {total_heroes} "
                             f"(ожидается не менее {MIN_TOTAL_HEROES}) — похоже на обрезанные данные")
+    version = grid.get("version") if isinstance(grid, dict) else None
+    if type(version) is not int or version != 3:
+        problems.append("ожидается формат Dota 2 (version: 3)")
     if problems:
         details = "; ".join(problems[:10])
         raise MetaGridError(
@@ -769,12 +541,10 @@ def run_update(args: argparse.Namespace) -> None:
         log.info("Пропуск: последнее успешное обновление %s", when)
         return
 
-    print(f"Скачиваю метовую сетку с {URL} ...")
-    log.info("Скачиваю %s (режим: %s)", URL, args.mode)
-    html = fetch_html(URL, verbose=args.verbose)
-
-    print(f"Извлекаю сетку (режим: {args.mode}) ...")
-    grid = parse_grid_from_html(html, mode=args.mode)
+    url = grid_url(args.mode)
+    print(f"Скачиваю метовую сетку с {url} ...")
+    log.info("Скачиваю %s (режим: %s)", url, args.mode)
+    grid = fetch_grid(url, verbose=args.verbose)
     validate_grid(grid)
     for line in grid_summary(grid):
         print(f"  {line}")
@@ -819,7 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Ежедневное обновление метовой сетки героев Dota 2 "
                     "с dota2protracker.com (режим D2PT Rating).",
     )
-    parser.add_argument("--mode", default=DEFAULT_MODE,
+    parser.add_argument("--mode", default=DEFAULT_MODE, choices=tuple(PRESETS),
                         help=f"режим выбора героев (по умолчанию: {DEFAULT_MODE})")
     parser.add_argument("--auto", action="store_true",
                         help="тихий режим для автозагрузки: пропуск, если обновлялись "

@@ -115,8 +115,7 @@ def fake_env(tmp_path, monkeypatch):
     """Сеть/Steam/state замоканы, запись идёт в tmp_path."""
     steam = tmp_path / "steam"
     (steam / "userdata" / "12345").mkdir(parents=True)
-    monkeypatch.setattr(metagrid, "fetch_html", lambda *a, **kw: "<html>")
-    monkeypatch.setattr(metagrid, "parse_grid_from_html", lambda html, mode: _valid_grid())
+    monkeypatch.setattr(metagrid, "fetch_grid", lambda *a, **kw: _valid_grid())
     monkeypatch.setattr(metagrid, "state_file_path", lambda: tmp_path / "state.json")
     return steam
 
@@ -155,7 +154,7 @@ def test_run_update_summary_printed(fake_env, monkeypatch, capsys):
 
 
 def test_run_update_invalid_grid_not_written(fake_env, monkeypatch):
-    monkeypatch.setattr(metagrid, "parse_grid_from_html", lambda html, mode: {"configs": []})
+    monkeypatch.setattr(metagrid, "fetch_grid", lambda *a, **kw: {"configs": []})
     args = _args("--steam-path", str(fake_env))
     with pytest.raises(metagrid.MetaGridError, match="невалидна"):
         metagrid.run_update(args)
