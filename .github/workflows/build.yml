@@ -1,45 +1,89 @@
 name: build
 
-permissions:
-  contents: write
-
 on:
+  pull_request:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
+    paths: [VERSION] # Branch releases are opt-in. Tag pushes ignore path filters.
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt pyinstaller
-
-      - name: Build exe
-        run: pyinstaller --onefile --name dota2-metagrid metagrid.py
-
-      - name: Copy remove-autostart.bat to dist
-        run: copy remove-autostart.bat dist\
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Install build and test dependencies
+        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - name: Run offline tests
+        run: python -m pytest -q
+      - name: Build Windows executable
+        run: python -m PyInstaller --onefile --name dota2-metagrid metagrid.py
+      - name: Check packaged CLI
+        run: .\dist\dota2-metagrid.exe --help
+      - name: Verify live sync on disposable Steam accounts
+        if: github.event_name != 'pull_request'
+        run: python scripts/smoke_release.py dist/dota2-metagrid.exe
+      - name: Package assets and checksums
+        shell: pwsh
+        run: |
+          Copy-Item remove-autostart.bat dist/
+          Get-FileHash dist/dota2-metagrid.exe,dist/remove-autostart.bat -Algorithm SHA256 |
+            ForEach-Object { "{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) } |
+            Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
         with:
           name: dota2-metagrid-windows
+          if-no-files-found: error
           path: |
             dist/dota2-metagrid.exe
             dist/remove-autostart.bat
+            dist/SHA256SUMS.txt
 
-      - name: Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  release:
+    needs: build-windows
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
         with:
-          files: |
-            dist/dota2-metagrid.exe
-            dist/remove-autostart.bat
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: dota2-metagrid-windows
+          path: dist
+      - name: Verify uploaded assets
+        working-directory: dist
+        run: sha256sum --check SHA256SUMS.txt
+      - name: Publish tested commit and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="v$(cat VERSION)"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version: $tag"; exit 1; }
+          if git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null; then
+            [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$(git rev-parse HEAD)" ]] ||
+              { echo "$tag already points to a different commit"; exit 1; }
+          fi
+          notes=(--generate-notes)
+          if [[ -f "docs/releases/$tag.md" ]]; then notes=(--notes-file "docs/releases/$tag.md"); fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
+            --title "$tag" "${notes[@]}" dist/dota2-metagrid.exe dist/remove-autostart.bat dist/SHA256SUMS.txt
