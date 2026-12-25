@@ -662,4 +662,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Windows consoles handle Unicode natively, but redirected streams may default
+    # to cp1252, which cannot even encode our Russian --help text.
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     sys.exit(main())
